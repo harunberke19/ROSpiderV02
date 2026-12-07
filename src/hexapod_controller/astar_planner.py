@@ -6,6 +6,8 @@ from geometry_msgs.msg import Twist, PoseStamped
 import math
 import numpy as np
 import heapq
+import time  
+import os    
 
 class GolemStrategicPlanner(Node):
     def __init__(self):
@@ -17,23 +19,31 @@ class GolemStrategicPlanner(Node):
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.path_pub = self.create_publisher(Path, '/planned_path', 10)
 
-        # --- DÜZELTİLEN HARİTA AYARLARI ---
+        # Harita Ayarları
         self.res = 0.1
-        self.width = 200 # Haritayı 100'den 200'e çıkardık (20x20 metre alan)
+        self.width = 200 
         self.grid = np.zeros((self.width, self.width))
-        self.offset = 10.0 # Artık (0,0) noktası tam 100. kareye (Merkeze) denk geliyor.
+        self.offset = 10.0 
 
-        # --- STRATEJİK PARAMETRELER ---
+        # Stratejik Parametreler
         self.inflation_cells = 5
         self.max_view_dist = 6.0
         self.target = (4.0, 4.0)
         self.pos = [0.0, 0.0, 0.0] 
         
         self.last_path_time = 0.0
-        self.path_update_interval = 1.0 # Tepki süresini hızlandırdık (2sn -> 1sn)
+        self.path_update_interval = 1.0 
         self.current_path = []
 
-        self.get_logger().info("GOLEM: Harita genişletildi. Merkezleme yapıldı.")
+        # METRİKLER VE SAYAÇLAR
+        self.mission_start_time = 0.0
+        self.goal_reached = False
+        
+        # --- GERÇEK GİDİLEN YOL İÇİN YENİ DEĞİŞKENLER ---
+        self.gercek_gidilen_yol = 0.0 
+        self.eski_konum = None
+
+        self.get_logger().info("GOLEM A* (Kilometre Sayacı Aktif) Hazır.")
 
     def world_to_grid(self, x, y):
         gx = int((x + self.offset) / self.res)
@@ -43,7 +53,6 @@ class GolemStrategicPlanner(Node):
     def scan_cb(self, msg):
         angle = msg.angle_min
         for r in msg.ranges:
-            # R > 0.60 FİLTRESİ: Robotun bacaklarını haritaya yazmasını engeller
             if not math.isnan(r) and not math.isinf(r) and r < self.max_view_dist and r > 0.60:
                 ox = self.pos[0] + r * math.cos(angle + self.pos[2])
                 oy = self.pos[1] + r * math.sin(angle + self.pos[2])
@@ -64,8 +73,26 @@ class GolemStrategicPlanner(Node):
         self.pos = [p.x, p.y, yaw]
         
         current_time = self.get_clock().now().nanoseconds / 1e9
+        
+        # Görev başlangıç zamanını kaydet
+        if self.mission_start_time == 0.0:
+            self.mission_start_time = current_time
+
+        # --- ARABANIN KİLOMETRE SAYACI MANTIĞI ---
+        # Eski konum boş değilse ve hedef henüz bulunmadıysa aradaki farkı topla
+        if self.eski_konum is not None and not self.goal_reached:
+            dx = p.x - self.eski_konum[0]
+            dy = p.y - self.eski_konum[1]
+            # Ufak mesafeyi (Hipotenüs) genel toplama ekle
+            self.gercek_gidilen_yol += math.hypot(dx, dy)
+        
+        # Şimdiki konumu "eski konum" olarak kaydet ki bir sonraki adımda kıyaslayabilelim
+        self.eski_konum = (p.x, p.y)
+        # ----------------------------------------
+
         if (current_time - self.last_path_time > self.path_update_interval) or len(self.current_path) == 0:
-            self.replan()
+            if not self.goal_reached:
+                self.replan()
             self.last_path_time = current_time
         
         self.execute_drive()
@@ -74,14 +101,39 @@ class GolemStrategicPlanner(Node):
         start = self.world_to_grid(self.pos[0], self.pos[1])
         goal = self.world_to_grid(self.target[0], self.target[1])
         
-        # ROBOTUN KENDİ ALANINI TEMİZLE (Hayalet engel sorunu çözümü)
-        for i in range(-3, 4): # 7x7 bir alanı (70cm) temizle, garanti olsun
+        for i in range(-3, 4): 
             for j in range(-3, 4):
                 cx, cy = start[0]+i, start[1]+j
                 if 0 <= cx < self.width and 0 <= cy < self.width:
                     self.grid[cx, cy] = 0
 
-        path = self.astar(start, goal)
+        start_time = time.perf_counter()
+        path, nodes_visited = self.astar(start, goal)
+        end_time = time.perf_counter()
+        
+        computation_time_ms = (end_time - start_time) * 1000
+        
+        path_length_m = 0.0
+        if path and len(path) > 1:
+            for i in range(1, len(path)):
+                dx = path[i][0] - path[i-1][0]
+                dy = path[i][1] - path[i-1][1]
+                path_length_m += math.hypot(dx, dy) * self.res
+
+        self.get_logger().info(f"Süre: {computation_time_ms:.2f}ms | İncelenen Düğüm: {nodes_visited} | Planlanan Rota: {path_length_m:.2f}m")
+
+        try:
+            file_name = 'algoritma_karsilastirma.csv'
+            file_exists = os.path.isfile(file_name)
+            
+            with open(file_name, 'a') as f:
+                if not file_exists:
+                    f.write("Algoritma,Hesaplama_Suresi_ms,Ziyaret_Edilen_Dugum,Yol_Uzunlugu_m\n")
+                
+                f.write(f"A*,{computation_time_ms:.4f},{nodes_visited},{path_length_m:.4f}\n")
+        except Exception as e:
+            self.get_logger().error(f"Veri kaydedilemedi: {e}")
+
         if path:
             self.current_path = path
             self.publish_path(path)
@@ -93,17 +145,32 @@ class GolemStrategicPlanner(Node):
         dist_to_goal = math.sqrt((self.target[0]-self.pos[0])**2 + (self.target[1]-self.pos[1])**2)
         
         if dist_to_goal < 0.4:
-            self.get_logger().info("HEDEFE VARILDI!")
+            if not self.goal_reached:
+                end_time = self.get_clock().now().nanoseconds / 1e9
+                total_mission_time = end_time - self.mission_start_time
+                
+                # --- ORTALAMA HIZ HESAPLAMASI ---
+                if total_mission_time > 0:
+                    ortalama_hiz = self.gercek_gidilen_yol / total_mission_time
+                else:
+                    ortalama_hiz = 0.0
+                
+                # Terminale Alt Alta Güzelce Yazdır
+                self.get_logger().info("\n" + "="*40 + 
+                                       "\n🏆 HEDEFE BAŞARIYLA VARILDI!" +
+                                       f"\n⏱️ Toplam Seyahat Süresi: {total_mission_time:.2f} Saniye" +
+                                       f"\n📏 Gerçekte Gidilen Yol : {self.gercek_gidilen_yol:.2f} Metre" +
+                                       f"\n🚀 Ortalama Hareket Hızı: {ortalama_hiz:.3f} m/s\n" +
+                                       "="*40)
+                self.goal_reached = True
+
             t.linear.x = 0.0; t.angular.z = 0.0
             self.cmd_pub.publish(t)
             return
 
-        # DÜZELTME: Rota 5'ten kısaysa bile hareket etmeli!
         if self.current_path and len(self.current_path) > 1:
-            # Yol uzunsa ileriye bak, kısaysa son noktaya bak
             lookahead = min(5, len(self.current_path)-1)
             target_pt = self.current_path[lookahead]
-            
             wx = (target_pt[0] * self.res) - self.offset
             wy = (target_pt[1] * self.res) - self.offset
             
@@ -117,7 +184,6 @@ class GolemStrategicPlanner(Node):
                 t.linear.x = 0.35 
                 t.angular.z = err * 1.5
         else:
-            # Rota yoksa veya çok kısaysa dur, boşuna dönme
             t.linear.x = 0.0
             t.angular.z = 0.0 
 
@@ -125,7 +191,7 @@ class GolemStrategicPlanner(Node):
 
     def publish_path(self, path):
         path_msg = Path()
-        path_msg.header.frame_id = "base_link" # RVIZ AYARINA DİKKAT: Burası 'odom' olmalı genelde ama senin setup'ına göre kalsın
+        path_msg.header.frame_id = "base_link" 
         yaw = self.pos[2]
         for pt in path:
             p = PoseStamped()
@@ -143,13 +209,18 @@ class GolemStrategicPlanner(Node):
         oheap = []
         heapq.heappush(oheap, (fscore[start], start))
         
+        nodes_visited = 0 
+        
         while oheap:
             current = heapq.heappop(oheap)[1]
+            nodes_visited += 1 
+            
             if current == goal:
                 data = []
                 while current in came_from:
                     data.append(current); current = came_from[current]
-                return data[::-1]
+                return data[::-1], nodes_visited
+                
             close_set.add(current)
             for i, j in neighbors:
                 neighbor = (current[0]+i, current[1]+j)
@@ -164,7 +235,8 @@ class GolemStrategicPlanner(Node):
                     gscore[neighbor] = tg
                     fscore[neighbor] = tg + self.dist(neighbor, goal)
                     heapq.heappush(oheap, (fscore[neighbor], neighbor))
-        return None
+                    
+        return None, nodes_visited
 
     def dist(self, a, b):
         return math.sqrt((b[0]-a[0])**2 + (b[1]-a[1])**2)
